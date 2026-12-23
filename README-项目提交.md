@@ -87,7 +87,7 @@ planet-atmosphere-desktop/
 ## 参考与致谢
 
 - 算法参考：Bruneton & Neyret (2008) 预计算大气散射；Hillaire (2020) 实时天空与大气；Schneider & Vos (2015) 实时体积云；Narkowicz (2015) ACES 色调映射近似。
-- 课程课件中的往届 demo 索引见提交材料 `04-参考demo项目/参考demo项目与资料清单.md`。
+- 课程课件中的往届 demo 索引见提交材料 `03-参考demo项目/参考demo项目与资料清单.md`。
 - UI 使用 Dear ImGui（MIT License）。
 
-> 详细项目汇报、使用说明、展示视频与参考清单见课程提交包 `07-作业提交/`。
+> 详细项目汇报与参考清单见课程提交包 `07-作业提交/`。
