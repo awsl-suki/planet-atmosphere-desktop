@@ -1,0 +1,31 @@
+// G2 compute 烘焙 32³ 色彩分级 3D LUT（青橙电影色调 + 轻微 S 曲线对比 + 饱和度微调）
+// 输入/输出都是显示域 gamma 编码的 [0,1] RGB；显示端三线性采样 uColorLUT。
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+layout(rgba16f, binding = 0) writeonly uniform image3D uOutLUT;
+
+void main() {
+  ivec3 gid = ivec3(gl_GlobalInvocationID);
+  const int SZ = 32;
+  if (gid.x >= SZ || gid.y >= SZ || gid.z >= SZ) return;
+
+  vec3 c = vec3(gid) / float(SZ - 1);
+
+  // 轻微 S 曲线把对比拉开一点，避免死黑也避免高光硬切
+  vec3 s = c * c * (3.0 - 2.0 * c);
+  vec3 g = mix(c, s, 0.20);
+
+  // 青橙分离色调：暗部偏青蓝，亮部偏暖金
+  float l = dot(g, vec3(0.2126, 0.7152, 0.0722));
+  float shadowW = 1.0 - smoothstep(0.0, 0.55, l);
+  float highW = smoothstep(0.45, 1.0, l);
+  // 纯黑（太空背景）保持 0，不把暗部青色抬到黑底上
+  float liftW = smoothstep(0.0, 0.06, l);
+  g += shadowW * liftW * vec3(-0.012, 0.006, 0.020) * (1.0 - 0.5 * l);
+  g += highW * vec3(0.024, 0.010, -0.012);
+
+  // 饱和度微调（围绕亮度）
+  float l2 = dot(g, vec3(0.2126, 0.7152, 0.0722));
+  g = mix(vec3(l2), g, 1.06);
+
+  imageStore(uOutLUT, gid, vec4(clamp(g, 0.0, 1.0), 1.0));
+}

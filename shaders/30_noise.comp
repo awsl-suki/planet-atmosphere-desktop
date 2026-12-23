@@ -1,0 +1,173 @@
+// =============================================================
+//  30_noise.comp —— E1：GPU compute 烘焙 3D 噪声纹理
+//
+//  输出两张 128³ RGBA8 纹理：
+//    uOutNoise（纹理单元 0，uNoise）
+//      R = 4 层 Perlin fBm（周期 4/8/16/32，权重 1/0.5/0.25/0.125），对比度拉到 0.35~0.65
+//      G = Worley(6) 的 1-F1，映射到 0.05~0.95
+//      B = Worley(12) 的 1-F1
+//      A = Worley(24) 的 1-F1
+//      和旧 assets/noise64.bin 语义完全一致，只是分辨率 64³→128³，R 多一层高频八度，
+//      云的细丝/边缘不再糊成一片。
+//    uOutWorley（纹理单元 12，uWorley）—— E3 多形态云专用
+//      R = F1（到最近特征点距离，单位：胞格）
+//      G = F2（到第二近特征点距离）
+//      B = F2 - F1（接近 0 = 在胞边界上 → 开胞蜂窝的“边”）
+//      A = 最近特征点所在胞格的随机数（给每个胞随机变化用）
+//      一格内放 8×8×8 个特征点；shader 里 sample uv=p*freq 即可
+//
+//  周期性：所有 lattice 都按 period/freq 取模，所以纹理在三个方向都能无缝平铺。
+//  整个烘焙在启动时跑一次（RTX 4060 上约几十毫秒），结果直接留在显存里，不落盘。
+// =============================================================
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(rgba8, binding = 0) writeonly uniform image3D uOutNoise;
+layout(rgba8, binding = 1) writeonly uniform image3D uOutWorley;
+uniform int uRes;   // 128
+
+// ---- 整数哈希（PCG 变体），保证不同显卡结果一致 ----
+uint hashU(uint x) {
+  x ^= x >> 16;
+  x *= 0x7feb352du;
+  x ^= x >> 15;
+  x *= 0x846ca68bu;
+  x ^= x >> 16;
+  return x;
+}
+
+uint hash3i(ivec3 c, uint seed) {
+  uint h = seed;
+  h = hashU(h ^ (uint(c.x) * 73856093u));
+  h = hashU(h ^ (uint(c.y) * 19349663u));
+  h = hashU(h ^ (uint(c.z) * 83492791u));
+  return h;
+}
+
+float hash1f(ivec3 c, uint seed) {
+  return float(hash3i(c, seed) & 0xFFFFFFu) / 16777216.0;
+}
+
+vec3 hash3f(ivec3 c, uint seed) {
+  uint h0 = hash3i(c, seed);
+  uint h1 = hashU(h0 ^ 0x9e3779b9u);
+  uint h2 = hashU(h1 ^ 0x85ebca6bu);
+  return vec3(float(h0 & 0xFFFFFFu), float(h1 & 0xFFFFFFu), float(h2 & 0xFFFFFFu)) / 16777216.0;
+}
+
+// ---- Perlin 梯度噪声 ----
+const vec3 GRAD12[12] = vec3[12](
+  vec3( 1,  1,  0), vec3(-1,  1,  0), vec3( 1, -1,  0), vec3(-1, -1,  0),
+  vec3( 1,  0,  1), vec3(-1,  0,  1), vec3( 1,  0, -1), vec3(-1,  0, -1),
+  vec3( 0,  1,  1), vec3( 0, -1,  1), vec3( 0,  1, -1), vec3( 0, -1, -1)
+);
+
+float fade(float t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
+
+int wrapI(int x, int n) { return ((x % n) + n) % n; }
+
+float gradDot(ivec3 c, vec3 d, int period, uint seed) {
+  ivec3 w = ivec3(wrapI(c.x, period), wrapI(c.y, period), wrapI(c.z, period));
+  int k = int(min(floor(hash1f(w, seed) * 12.0), 11.0));
+  return dot(GRAD12[k], d);
+}
+
+float perlin(vec3 p, int period, uint seed) {
+  ivec3 i = ivec3(floor(p));
+  vec3 f = fract(p);
+  vec3 u = vec3(fade(f.x), fade(f.y), fade(f.z));
+
+  float n000 = gradDot(i + ivec3(0, 0, 0), f - vec3(0, 0, 0), period, seed);
+  float n100 = gradDot(i + ivec3(1, 0, 0), f - vec3(1, 0, 0), period, seed);
+  float n010 = gradDot(i + ivec3(0, 1, 0), f - vec3(0, 1, 0), period, seed);
+  float n110 = gradDot(i + ivec3(1, 1, 0), f - vec3(1, 1, 0), period, seed);
+  float n001 = gradDot(i + ivec3(0, 0, 1), f - vec3(0, 0, 1), period, seed);
+  float n101 = gradDot(i + ivec3(1, 0, 1), f - vec3(1, 0, 1), period, seed);
+  float n011 = gradDot(i + ivec3(0, 1, 1), f - vec3(0, 1, 1), period, seed);
+  float n111 = gradDot(i + ivec3(1, 1, 1), f - vec3(1, 1, 1), period, seed);
+
+  float nx00 = mix(n000, n100, u.x);
+  float nx10 = mix(n010, n110, u.x);
+  float nx01 = mix(n001, n101, u.x);
+  float nx11 = mix(n011, n111, u.x);
+  float nxy0 = mix(nx00, nx10, u.y);
+  float nxy1 = mix(nx01, nx11, u.y);
+  return mix(nxy0, nxy1, u.z);
+}
+
+float perlinFbm(vec3 uv) {
+  // 周期 4/8/16/32 的 4 层八度；高分辨率 128³ 下第 4 层能提供真正的细丝结构
+  float acc = 0.0;
+  acc += perlin(uv * 4.0,  4,  11u) * 1.0;
+  acc += perlin(uv * 8.0,  8,  23u) * 0.5;
+  acc += perlin(uv * 16.0, 16, 37u) * 0.25;
+  acc += perlin(uv * 32.0, 32, 53u) * 0.125;
+  acc /= 1.875;
+  return clamp(acc * 0.5 + 0.5, 0.0, 1.0);
+}
+
+// ---- Worley 噪声：返回 (F1, F2, 最近胞格随机数) ----
+vec3 worley(vec3 uv, int freq, uint seed, out float cellRnd) {
+  vec3 p = uv * float(freq);
+  ivec3 c = ivec3(floor(p));
+  vec3 f = fract(p);
+  float f1 = 10.0;
+  float f2 = 10.0;
+  float rnd = 0.0;
+
+  for (int dz = -1; dz <= 1; dz++) {
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        ivec3 g = ivec3(dx, dy, dz);
+        ivec3 wc = ivec3(wrapI(c.x + dx, freq), wrapI(c.y + dy, freq), wrapI(c.z + dz, freq));
+        vec3 jitter = hash3f(wc, seed);
+        vec3 fp = vec3(g) + jitter;
+        vec3 d = fp - f;
+        float dd = dot(d, d);
+        if (dd < f1) {
+          f2 = f1;
+          f1 = dd;
+          rnd = hash1f(wc, seed ^ 0x51ed27u);
+        } else if (dd < f2) {
+          f2 = dd;
+        }
+      }
+    }
+  }
+  return vec3(sqrt(f1), sqrt(f2), rnd);
+}
+
+float remap01(float x, float a, float b) {
+  return clamp((x - a) / max(b - a, 1e-5), 0.0, 1.0);
+}
+
+void main() {
+  ivec3 gid = ivec3(gl_GlobalInvocationID);
+  if (gid.x >= uRes || gid.y >= uRes || gid.z >= uRes) return;
+
+  vec3 uv = (vec3(gid) + 0.5) / float(uRes);
+
+  // ---- 主噪声纹理（与旧 noise64.bin 同语义）----
+  float pf = perlinFbm(uv);
+  float c6, c12, c24;
+  vec3 w6  = worley(uv,  6, 101u, c6);
+  vec3 w12 = worley(uv, 12, 211u, c12);
+  vec3 w24 = worley(uv, 24, 307u, c24);
+  vec4 nCol = vec4(
+    remap01(pf, 0.35, 0.65),
+    remap01(1.0 - clamp(w6.x,  0.0, 1.0), 0.05, 0.95),
+    remap01(1.0 - clamp(w12.x, 0.0, 1.0), 0.05, 0.95),
+    remap01(1.0 - clamp(w24.x, 0.0, 1.0), 0.05, 0.95)
+  );
+  imageStore(uOutNoise, gid, nCol);
+
+  // ---- E3 专用 Worley 纹理：F1 / F2 / F2-F1 / 胞格随机 ----
+  float cw;
+  vec3 w8 = worley(uv, 8, 909u, cw);
+  vec4 wCol = vec4(
+    clamp(w8.x, 0.0, 1.0),
+    clamp(w8.y, 0.0, 1.0),
+    clamp(w8.y - w8.x, 0.0, 1.0),
+    cw
+  );
+  imageStore(uOutWorley, gid, wCol);
+}

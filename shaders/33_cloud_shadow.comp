@@ -1,0 +1,66 @@
+// =============================================================
+//  33_cloud_shadow.comp —— D1 附加：compute 烘焙云层太阳阴影 LUT
+//
+//  片元里 cloudSunTau(p) 要对每个云采样点再走最多 24 步云密度积分 —— 这是
+//  D 阶段前最大的性能瓶颈（实测占地球默认视角约 2/3 帧时间）。
+//  这里把整个云层的「朝太阳方向的光学厚度 tau」预烘成一张 3D 表：
+//    纹理 128（经度 U，REPEAT）× 64（纬度 V，CLAMP）× 16（云底→云顶 W，CLAMP）
+//    通道 R = raw tau（密度 × 长度，σ 仍在片元里乘）
+//  片元只做一次坐标换算 + texture() 三线性采样，24 步积分从每像素每云点
+//  变成每个 LUT 网格点只算一次。
+//
+//  只在影响云影的参数（星球 / 云量 / 时间 / 自转 / 太阳方向 / 云消光）变化时重烘；
+//  默认截图场景参数固定，72 帧只烘一次。compute 不可用时片元自动回退旧积分路径。
+// =============================================================
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(rgba16f, binding = 0) writeonly uniform image3D uOutShadow;
+
+void main() {
+  ivec3 gid = ivec3(gl_GlobalInvocationID);
+  ivec3 sz = imageSize(uOutShadow);
+  if (gid.x >= sz.x || gid.y >= sz.y || gid.z >= sz.z) return;
+
+  float bottom = profCloudBottom();
+  float top = profCloudTop();
+
+  float u = (float(gid.x) + 0.5) / float(sz.x);
+  float v = (float(gid.y) + 0.5) / float(sz.y);
+  float w = (float(gid.z) + 0.5) / float(sz.z);
+
+  // 星球固连球坐标：经度 -π..π，纬度 -π/2..π/2，半径 = 云底→云顶按 w 插值
+  float lon = (u - 0.5) * 2.0 * PI;
+  float lat = (v - 0.5) * PI;
+  float cl = cos(lat);
+  vec3 dirP = vec3(cl * cos(lon), sin(lat), cl * sin(lon));
+  float radius = mix(bottom, top, w);
+  vec3 pPlanet = dirP * radius;
+  vec3 pWorld = planetToWorld(pPlanet);
+
+  // 和片元旧 cloudSunTau 同一套积分：世界坐标 + uSunDir，云密度内部再转星球系
+  float tau = 0.0;
+  float t0, t1;
+  if (raySphere(pWorld, uSunDir, top, t0, t1)) {
+    float a = max(t0, 0.0);
+    float b = t1;
+    float g0, g1;
+    if (raySphere(pWorld, uSunDir, bottom, g0, g1) && g0 > 0.0) b = min(b, g0);
+    float len = max(b - a, 0.0);
+    int stepsLight = max(uStepsLight, 1);
+    if (len > 0.0) {
+      float a0, a1;
+      float atmLen = raySphere(pWorld, uSunDir, profAtmoTop(), a0, a1) ? max(a1, 0.0) : 0.0;
+      float dsAtm = atmLen / float(stepsLight);
+      float lstep = max(dsAtm * 0.25, len / float(2 * stepsLight));
+      int nStep = int(ceil(len / lstep));
+      float ph = uTime * P_EVO_SPEED;
+      for (int i = 0; i < 2 * uStepsLight; i++) {
+        if (i >= nStep) break;
+        vec3 q = pWorld + uSunDir * (a + lstep * (float(i) + 0.5));
+        tau += cloudDensity(q, ph) * lstep;
+        if (tau * profCloudSigma().r * uCloudSigmaScale > 12.0) break;
+      }
+    }
+  }
+
+  imageStore(uOutShadow, gid, vec4(tau, 0.0, 0.0, 1.0));
+}

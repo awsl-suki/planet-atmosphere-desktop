@@ -1,0 +1,100 @@
+// =============================================================
+//  31_scatter_lut.comp —— D1：compute 烘焙大气透射率 + 散射 LUT
+//
+//  输出一张 64×256 RGBA16F 2D 纹理（宽=U 太阳天顶角余弦，高=V 高度）：
+//    U：u = (cosSunAngle + 1) * 0.5，0=天底 cos=-1，1=天顶 cos=+1
+//    V：v = sqrt(h / P_H_LUT_MAX)，0=海平面，1=最高大气顶 0.030（P1 非线性高度：近地更密，第一行约 0.7 m）
+//    RGB：从该点到大气顶、朝太阳方向的透过率 T_sun（和片元旧 transmittanceToSun 同公式）
+//         —— 含 Rayleigh / Mie / 臭氧 / 甲烷吸收，三颗星球按 uPlanetPreset 切换参数
+//    A：散射损失比例 1 - luminance(T_sun)（太阳直射被散出/吸收的能量占比，给调试/后续复用）
+//
+//  球对称大气里，T_sun 只跟「高度 h」和「当地法线与太阳夹角 cosθ」有关；
+//  把这两个维度烘成表，片元 raymarch 里原本 12 步的向光积分就变成一次纹理采样。
+//
+//  尺寸约定：image width = 64（角），height = 256（高度）；
+//  即契约里的 256（高）×64（角），RGBA16F，LINEAR / CLAMP_TO_EDGE。
+// =============================================================
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(rgba16f, binding = 0) writeonly uniform image2D uOutLUT;
+
+uniform int   uPlanetPreset;
+uniform float uAtmoMieScale;
+uniform float uAtmoHScale;
+uniform int   uLutSteps;      // 向光积分步数（与旧片元 uStepsLight=12 对齐，保持观感一致）
+// H3：PlanetProfile 参数（由 bakeScatterLUTNow 按当前星球/自定义配置即时传入）
+uniform float uProfTop, uProfHRay, uProfHMie, uProfOzone, uProfAero;
+uniform float uProfHAbs, uProfHazeH;
+uniform vec3  uProfBetaR, uProfBetaMExt, uProfAbsorb, uProfHazeCoef;
+
+float lutDensityR(float h) {
+  return exp(-max(h, 0.0) / max(uProfHRay * uAtmoHScale, 1e-7));
+}
+
+float lutDensityM(float h) {
+  float hh = max(h, 0.0) / uAtmoHScale;
+  float d = exp(-hh / max(uProfHMie, 1e-7));
+  if (uProfAero > 0.5) d += P_AERO_BL_W * exp(-hh / P_AERO_BL_H);
+  return d;
+}
+
+float lutDensityO(float h) {
+  float z = (max(h, 0.0) - P_OZONE_CENTER) / P_OZONE_WIDTH;
+  return exp(-z * z) * uProfOzone;
+}
+
+float lutDensityAbs(float h) { return exp(-max(h, 0.0) / max(uProfHAbs, 1e-6)); }
+float lutDensityHaze(float h) { return exp(-max(h, 0.0) / max(uProfHazeH, 1e-5)); }
+
+void main() {
+  ivec2 gid = ivec2(gl_GlobalInvocationID);
+  ivec2 size = imageSize(uOutLUT);
+  if (gid.x >= size.x || gid.y >= size.y) return;
+
+  // Texel center → (u=cos 天顶角, v=高度)
+  float u = (float(gid.x) + 0.5) / float(size.x);
+  float v = (float(gid.y) + 0.5) / float(size.y);
+  float cosT = u * 2.0 - 1.0;
+  // P1：V 采用 sqrt 高度映射（片元 transmittanceToSun / transmittanceToSunLocal 同步）
+  float h = v * v * P_H_LUT_MAX;
+  float r = P_PLANET_R + h;
+  float top = uProfTop;
+
+  // 取当地法线 = +Y，太阳方向在 XY 平面里，保证 dot(n, sun) = cosT
+  float sinT = sqrt(max(1.0 - cosT * cosT, 0.0));
+  vec3 sunDir = vec3(sinT, cosT, 0.0);
+  vec3 p = vec3(0.0, r, 0.0);
+
+  // 和片元旧实现同一套遮挡判断：太阳在地平线以下 → 被行星挡住，透过率 0
+  float sinHorizon = sqrt(max(1.0 - (P_PLANET_R * P_PLANET_R) / (r * r), 0.0));
+  if (cosT < -sinHorizon - 1e-6) {
+    imageStore(uOutLUT, gid, vec4(0.0, 0.0, 0.0, 1.0));
+    return;
+  }
+
+  // 到大气顶的距离
+  float b = dot(p, sunDir);
+  float c = dot(p, p) - top * top;
+  float disc = b * b - c;
+  float tTop = disc > 0.0 ? (-b + sqrt(disc)) : 0.0;
+  tTop = max(tTop, 0.0);
+
+  int steps = max(uLutSteps, 4);
+  float ds = tTop / float(steps);
+  vec3 tau = vec3(0.0);
+  for (int i = 0; i < 128; i++) {
+    if (i >= steps) break;
+    vec3 q = p + sunDir * (ds * (float(i) + 0.5));
+    float hq = length(q) - P_PLANET_R;
+    vec3 ext = uProfBetaR * lutDensityR(hq)
+             + uProfBetaMExt * uAtmoMieScale * lutDensityM(hq)
+             + vec3(P_BETA_O * lutDensityO(hq))
+             + uProfAbsorb * lutDensityAbs(hq)
+             + uProfHazeCoef * lutDensityHaze(hq);
+    tau += ext * ds;
+  }
+
+  vec3 T = exp(-tau);
+  float scatter = 1.0 - clamp(dot(T, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+  imageStore(uOutLUT, gid, vec4(T, scatter));
+}
